@@ -12,6 +12,7 @@ dependencies = [
     "kokoro>=0.9.4",
     "soundfile>=0.14.0",
     "numpy",
+    "PyQt6>=6.5",
 ]
 
 [project.optional-dependencies]

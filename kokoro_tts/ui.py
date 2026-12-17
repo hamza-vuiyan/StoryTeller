@@ -1,19 +1,23 @@
 """PyQt6 interface and playback orchestration for Kokoro TTS."""
 
+import json
+import os
 import threading
 import subprocess
-import os
 import queue
 import signal
 import re
+from pathlib import Path
+
 import numpy as np
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject
-from PyQt6.QtGui import QFont, QFontInfo
+from PyQt6.QtGui import QFont, QFontInfo, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QComboBox, QPushButton, QTextEdit, QSlider, QFrame,
-    QFileDialog, QStatusBar, QMessageBox, QSizePolicy
+    QFileDialog, QStatusBar, QMessageBox, QSizePolicy, QLineEdit,
+    QMenuBar, QDialog, QDialogButtonBox, QFormLayout
 )
 
 from kokoro import KPipeline
@@ -21,6 +25,7 @@ from .audio import get_player_command, trim_silence
 from .config import get_kokoro_device
 from .voices import VOICES, VOICE_TRAITS
 
+_SETTINGS_PATH = Path.home() / ".kokoro_tts_settings.json"
 _DEVANAGARI_FONT_FAMILIES = (
     "Noto Sans Devanagari", "Noto Sans", "DejaVu Sans", "Ubuntu", "Inter"
 )
@@ -33,6 +38,67 @@ def _text_font(size=11):
         if f.exactMatch() or QFontInfo(f).family() == family:
             return f
     return QFont()
+
+
+def _load_settings():
+    """Load persisted UI settings from disk."""
+    try:
+        with open(_SETTINGS_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_settings(settings):
+    """Persist UI settings to disk."""
+    try:
+        with open(_SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+    except Exception:
+        pass
+
+
+class _SettingsDialog(QDialog):
+    """Dialog for setting the default voice model and other preferences."""
+
+    def __init__(self, voices, voice_traits, current_default, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(400)
+
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+
+        self.default_voice_cb = QComboBox()
+        self.default_voice_label_to_id = {}
+        for name, voice_id in voices.items():
+            label = (
+                f"{name} {voice_traits[voice_id]}"
+                if voice_id in voice_traits
+                else name
+            )
+            self.default_voice_cb.addItem(label, voice_id)
+            self.default_voice_label_to_id[label] = voice_id
+        if current_default in self.default_voice_label_to_id.values():
+            for label, vid in self.default_voice_label_to_id.items():
+                if vid == current_default:
+                    self.default_voice_cb.setCurrentText(label)
+                    break
+        form.addRow("Default voice:", self.default_voice_cb)
+
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_voice_id(self):
+        return self.default_voice_cb.currentData()
 
 
 class _Bridge(QObject):
@@ -59,6 +125,8 @@ class KokoroApp(QMainWindow):
         self.current_sentences = []
         self.player_command = get_player_command()
 
+        self._settings = _load_settings()
+
         self._bridge = _Bridge()
         self._bridge.status_changed.connect(self._set_status)
         self._bridge.slider_changed.connect(self._set_slider_value)
@@ -67,6 +135,8 @@ class KokoroApp(QMainWindow):
         self._bridge.play_button_enabled.connect(self._set_play_button_enabled)
 
         self._build_ui()
+        self._apply_settings()
+        self._install_shortcuts()
 
     # ------------------------------------------------------------------
     # UI construction
@@ -78,6 +148,13 @@ class KokoroApp(QMainWindow):
         root = QVBoxLayout(central)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
+
+        # Menu bar
+        menu_bar = QMenuBar()
+        self.setMenuBar(menu_bar)
+        settings_menu = menu_bar.addMenu("&Settings")
+        settings_action = settings_menu.addAction("Preferences…")
+        settings_action.triggered.connect(self._open_settings)
 
         # Voice row
         voice_row = QHBoxLayout()
@@ -92,6 +169,13 @@ class KokoroApp(QMainWindow):
         default_voice_label = next(
             name for name, voice_id in VOICES.items() if voice_id == "am_adam"
         )
+
+        self.voice_filter = QLineEdit()
+        self.voice_filter.setPlaceholderText("Filter voices…")
+        self.voice_filter.setClearButtonEnabled(True)
+        self.voice_filter.textChanged.connect(self._filter_voices)
+        voice_row.addWidget(self.voice_filter)
+
         self.voice_cb = QComboBox()
         self.voice_cb.addItems(list(self.voice_label_to_id))
         self.voice_cb.setCurrentText(default_voice_label)
@@ -169,6 +253,86 @@ class KokoroApp(QMainWindow):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("Ready")
+
+    # ------------------------------------------------------------------
+    # Settings / shortcuts
+    # ------------------------------------------------------------------
+
+    def _apply_settings(self):
+        # Prefer explicit default voice, fall back to last-used voice, then am_adam
+        default_voice = self._settings.get("default_voice")
+        last_voice = self._settings.get("voice")
+        startup_voice = default_voice or last_voice or "am_adam"
+
+        if startup_voice in self.voice_label_to_id.values():
+            for label, vid in self.voice_label_to_id.items():
+                if vid == startup_voice:
+                    self.voice_cb.setCurrentText(label)
+                    break
+
+        text = self._settings.get("text", "")
+        if text:
+            self.text_area.setPlainText(text)
+
+        geometry = self._settings.get("geometry")
+        if geometry:
+            self.restoreGeometry(geometry.encode("latin-1"))
+
+    def _save_current_settings(self):
+        self._settings["voice"] = self.voice_label_to_id.get(
+            self.voice_cb.currentText()
+        )
+        self._settings["text"] = self.text_area.toPlainText()
+        self._settings["geometry"] = self.saveGeometry().data().decode("latin-1")
+        _save_settings(self._settings)
+
+    def _install_shortcuts(self):
+        QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_play_pause)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.stop_playback)
+        QShortcut(QKeySequence.StandardKey.Paste, self, self.paste_clipboard)
+        QShortcut(QKeySequence.StandardKey.Open, self, self.upload_file)
+
+    def _toggle_play_pause(self):
+        if self.current_process and self.is_paused:
+            self.pause_playback()
+        elif self.current_process and not self.is_paused:
+            self.pause_playback()
+        else:
+            self.play_text()
+
+    def _open_settings(self):
+        default_voice = self._settings.get("default_voice")
+        dialog = _SettingsDialog(
+            VOICES, VOICE_TRAITS, default_voice, self
+        )
+        if dialog.exec():
+            selected = dialog.selected_voice_id()
+            self._settings["default_voice"] = selected
+            _save_settings(self._settings)
+            # Apply the new default voice to the combo box
+            for label, vid in self.voice_label_to_id.items():
+                if vid == selected:
+                    self.voice_cb.setCurrentText(label)
+                    break
+            self._set_status(f"Default voice set to {selected}")
+
+    # ------------------------------------------------------------------
+    # Voice filter
+    # ------------------------------------------------------------------
+
+    def _filter_voices(self, text):
+        text = text.lower().strip()
+        self.voice_cb.clear()
+        for name, voice_id in VOICES.items():
+            label = (
+                f"{name} {VOICE_TRAITS[voice_id]}"
+                if voice_id in VOICE_TRAITS
+                else name
+            )
+            if not text or text in label.lower() or text in voice_id.lower():
+                self.voice_cb.addItem(label, voice_id)
+        if self.voice_cb.count() > 0:
+            self.voice_cb.setCurrentIndex(0)
 
     # ------------------------------------------------------------------
     # Thread-safe UI helpers
@@ -259,7 +423,6 @@ class KokoroApp(QMainWindow):
     # ------------------------------------------------------------------
 
     def _on_slider_value_changed(self, val):
-        # Debounce handled inside play_text path; slider moves update index.
         pass
 
     def seek_prev(self):
@@ -331,7 +494,9 @@ class KokoroApp(QMainWindow):
             self._bridge.status_changed.emit("Generating…")
 
             text_subset = self.current_sentences[start_index:]
-            generator = pipeline(text_subset, voice=voice_id, speed=1.0)
+            generator = pipeline(
+                text_subset, voice=voice_id
+            )
 
             audio_queue = queue.Queue(maxsize=12)
 
@@ -418,3 +583,12 @@ class KokoroApp(QMainWindow):
                 **pipeline_options,
             )
         return self.pipelines[lang_code]
+
+    # ------------------------------------------------------------------
+    # Window events
+    # ------------------------------------------------------------------
+
+    def closeEvent(self, event):
+        self.stop_playback()
+        self._save_current_settings()
+        super().closeEvent(event)

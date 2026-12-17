@@ -2,6 +2,22 @@
 
 A small, offline-capable desktop interface for local Kokoro text-to-speech. The same application code can run with CPU-only PyTorch or a CUDA-enabled PyTorch install; users choose the compute backend when setting up their own environment.
 
+## Project layout
+
+```text
+kokoro/
+├── app.py                 # Backward-compatible launcher
+├── kokoro_tts/             # Installable application package
+│   ├── __main__.py         # Desktop application entry point
+│   ├── ui.py               # Tkinter interface and playback coordination
+│   ├── audio.py            # Audio player selection and silence trimming
+│   ├── config.py           # Runtime environment configuration
+│   └── voices.py           # All 54 built-in voice labels and identifiers
+├── pyproject.toml          # Package metadata and console command
+├── requirements.txt        # Editable project install
+└── .gitignore              # Local environments, caches, and build output
+```
+
 The current desktop audio implementation targets Linux (Ubuntu tested) and uses `paplay` or `aplay`. The Kokoro model and voice data are downloaded on first use and cached locally; after that, synthesis can run without a network connection.
 
 ## Requirements
@@ -50,8 +66,10 @@ PyTorch's CUDA build includes the CUDA runtime libraries it needs; the host stil
 ## Run
 
 ```bash
-python app.py
+python -m kokoro_tts
 ```
+
+The old `python app.py` entry point remains available. Installing the project also provides the `kokoro-tts` command.
 
 To explicitly select a backend:
 
@@ -61,7 +79,7 @@ KOKORO_DEVICE=cpu python app.py
 KOKORO_DEVICE=cuda python app.py
 ```
 
-The first synthesis downloads the Kokoro model and required voice data. Subsequent runs use the local cache. The source and instructions are shared; each user installs the PyTorch build that matches their own hardware rather than relying on one oversized, hardware-specific binary.
+The requirements install includes the Japanese and Mandarin G2P extras, so all listed language voices can be used. The first synthesis downloads the Kokoro model and required voice data. Subsequent runs use the local cache. The source and instructions are shared; each user installs the PyTorch build that matches their own hardware rather than relying on one oversized, hardware-specific binary.
 
 ## Features
 

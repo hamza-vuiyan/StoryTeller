@@ -1,20 +1,18 @@
 """Application entry point for ``python -m kokoro_tts``."""
 
-import tkinter as tk
-from tkinter import ttk
+import sys
+
+from PyQt6.QtWidgets import QApplication
 
 from .ui import KokoroApp
 
 
 def main():
-    """Create the desktop window and start Tk's event loop."""
-    root = tk.Tk()
-    style = ttk.Style()
-    if "clam" in style.theme_names():
-        style.theme_use("clam")
-
-    KokoroApp(root)
-    root.mainloop()
+    """Create the desktop window and start Qt's event loop."""
+    app = QApplication(sys.argv)
+    window = KokoroApp()
+    window.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":

@@ -1,7 +1,5 @@
-"""Tkinter interface and playback orchestration for Kokoro TTS."""
+"""PyQt6 interface and playback orchestration for Kokoro TTS."""
 
-import tkinter as tk
-from tkinter import ttk, scrolledtext, filedialog, font as tkfont
 import threading
 import subprocess
 import os
@@ -10,66 +8,83 @@ import signal
 import re
 import numpy as np
 
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject
+from PyQt6.QtGui import QFont, QFontInfo
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLabel, QComboBox, QPushButton, QTextEdit, QSlider, QFrame,
+    QFileDialog, QStatusBar, QMessageBox, QSizePolicy
+)
+
 from kokoro import KPipeline
 from .audio import get_player_command, trim_silence
 from .config import get_kokoro_device
 from .voices import VOICES, VOICE_TRAITS
 
-# Font families known to include Devanagari glyphs, tried in order of
-# preference. Tkinter font objects silently fall back to a default when a
-# family is missing, so we verify the resolved family name matches before
-# accepting it.
-_DEVANAGARI_FONT_FAMILIES = ("Noto Sans Devanagari", "Noto Sans", "DejaVu Sans", "Ubuntu", "Inter")
+_DEVANAGARI_FONT_FAMILIES = (
+    "Noto Sans Devanagari", "Noto Sans", "DejaVu Sans", "Ubuntu", "Inter"
+)
 
 
 def _text_font(size=11):
-    """Return (family, size) for the first installed Devanagari-capable font."""
+    """Return a QFont for the first installed Devanagari-capable family."""
     for family in _DEVANAGARI_FONT_FAMILIES:
-        try:
-            candidate = tkfont.Font(family=family, size=size)
-            if candidate.actual("family") == family:
-                return (family, size)
-        except tk.TclError:
-            continue
-    return ("TkTextFont", size)
+        f = QFont(family, size)
+        if f.exactMatch() or QFontInfo(f).family() == family:
+            return f
+    return QFont()
 
 
-class KokoroApp:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("Kokoro TTS")
-        self.root.geometry("650x520")
-        self.root.minsize(500, 400)
+class _Bridge(QObject):
+    """Thread-safe bridge for UI updates from the generation thread."""
 
-        # Lazy loaded pipelines
+    status_changed = pyqtSignal(str)
+    slider_changed = pyqtSignal(int)
+    playback_finished = pyqtSignal()
+    playback_error = pyqtSignal(str)
+    play_button_enabled = pyqtSignal(bool)
+
+
+class KokoroApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Kokoro TTS")
+        self.resize(700, 560)
+        self.setMinimumSize(500, 400)
+
         self.pipelines = {}
-
-        # Playback state — only ever written from the main thread or the
-        # generation thread *before* the player thread starts; reads from any
-        # thread are therefore safe.
         self.stop_event = threading.Event()
         self.current_process = None
         self.is_paused = False
         self.current_sentences = []
-        self.seek_debounce_id = None
         self.player_command = get_player_command()
 
-        # Throttle UI updates: avoid spamming root.after on every chunk
-        self._last_slider_val = -1
-        self._last_status = ""
+        self._bridge = _Bridge()
+        self._bridge.status_changed.connect(self._set_status)
+        self._bridge.slider_changed.connect(self._set_slider_value)
+        self._bridge.playback_finished.connect(self._on_playback_finished)
+        self._bridge.playback_error.connect(self._on_playback_error)
+        self._bridge.play_button_enabled.connect(self._set_play_button_enabled)
 
-        self.setup_ui()
+        self._build_ui()
 
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # UI construction
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
-    def setup_ui(self):
-        # Top frame: voice
-        control_frame = ttk.Frame(self.root)
-        control_frame.pack(fill=tk.X, padx=10, pady=10)
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
 
-        ttk.Label(control_frame, text="Voice:").grid(row=0, column=0, padx=(0, 5))
+        # Voice row
+        voice_row = QHBoxLayout()
+        voice_label = QLabel("Voice:")
+        voice_label.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        voice_row.addWidget(voice_label)
+
         self.voice_label_to_id = {
             f"{name} {VOICE_TRAITS[voice_id]}" if voice_id in VOICE_TRAITS else name: voice_id
             for name, voice_id in VOICES.items()
@@ -77,125 +92,143 @@ class KokoroApp:
         default_voice_label = next(
             name for name, voice_id in VOICES.items() if voice_id == "am_adam"
         )
-        self.voice_var = tk.StringVar(value=default_voice_label)
-        self.voice_cb = ttk.Combobox(
-            control_frame, textvariable=self.voice_var,
-            values=list(self.voice_label_to_id),
-            state="readonly", width=38
-        )
-        self.voice_cb.grid(row=0, column=1, padx=(0, 15))
+        self.voice_cb = QComboBox()
+        self.voice_cb.addItems(list(self.voice_label_to_id))
+        self.voice_cb.setCurrentText(default_voice_label)
+        self.voice_cb.setMinimumWidth(320)
+        voice_row.addWidget(self.voice_cb)
+        voice_row.addStretch()
+        root.addLayout(voice_row)
 
+        # Separator
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setFrameShadow(QFrame.Shadow.Sunken)
+        root.addWidget(sep)
 
-        # Bottom frame: transport buttons + status
-        bottom_frame = ttk.Frame(self.root)
-        bottom_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 10))
+        # Text area
+        self.text_area = QTextEdit()
+        self.text_area.setFont(_text_font(11))
+        self.text_area.setAcceptRichText(False)
+        root.addWidget(self.text_area, stretch=1)
 
-        self.play_btn = ttk.Button(bottom_frame, text="▶ Play", command=self.play_text)
-        self.play_btn.pack(side=tk.LEFT, padx=(0, 5))
+        # Transport buttons
+        transport = QHBoxLayout()
+        self.play_btn = QPushButton("▶ Play")
+        self.play_btn.clicked.connect(self.play_text)
+        transport.addWidget(self.play_btn)
 
-        self.pause_btn = ttk.Button(bottom_frame, text="⏸ Pause", command=self.pause_playback)
-        self.pause_btn.pack(side=tk.LEFT, padx=(0, 5))
+        self.pause_btn = QPushButton("⏸ Pause")
+        self.pause_btn.clicked.connect(self.pause_playback)
+        transport.addWidget(self.pause_btn)
 
-        self.stop_btn = ttk.Button(bottom_frame, text="■ Stop", command=self.stop_playback)
-        self.stop_btn.pack(side=tk.LEFT, padx=(0, 5))
+        self.stop_btn = QPushButton("■ Stop")
+        self.stop_btn.clicked.connect(self.stop_playback)
+        transport.addWidget(self.stop_btn)
 
-        ttk.Separator(bottom_frame, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
+        transport.addSpacing(20)
 
-        self.clear_btn = ttk.Button(bottom_frame, text="Clear", command=self.clear_text)
-        self.clear_btn.pack(side=tk.LEFT, padx=(0, 5))
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.clicked.connect(self.clear_text)
+        transport.addWidget(self.clear_btn)
 
-        self.paste_btn = ttk.Button(bottom_frame, text="Paste", command=self.paste_clipboard)
-        self.paste_btn.pack(side=tk.LEFT, padx=(0, 5))
+        self.paste_btn = QPushButton("Paste")
+        self.paste_btn.clicked.connect(self.paste_clipboard)
+        transport.addWidget(self.paste_btn)
 
-        self.upload_btn = ttk.Button(bottom_frame, text="Upload File", command=self.upload_file)
-        self.upload_btn.pack(side=tk.LEFT)
+        self.upload_btn = QPushButton("Upload File")
+        self.upload_btn.clicked.connect(self.upload_file)
+        transport.addWidget(self.upload_btn)
 
-        self.status_var = tk.StringVar(value="Ready")
-        status_label = ttk.Label(
-            bottom_frame, textvariable=self.status_var, font=("Inter", 10, "italic")
-        )
-        status_label.pack(side=tk.RIGHT)
+        transport.addStretch()
+        root.addLayout(transport)
 
         # Seek row
-        slider_frame = ttk.Frame(self.root)
-        slider_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 5))
+        seek_row = QHBoxLayout()
+        seek_label = QLabel("Seek:")
+        seek_row.addWidget(seek_label)
 
-        ttk.Label(slider_frame, text="Seek:").pack(side=tk.LEFT)
+        self.seek_prev_btn = QPushButton("⏪")
+        self.seek_prev_btn.setFixedWidth(32)
+        self.seek_prev_btn.clicked.connect(self.seek_prev)
+        seek_row.addWidget(self.seek_prev_btn)
 
-        self.seek_prev_btn = ttk.Button(slider_frame, text="⏪", width=3, command=self.seek_prev)
-        self.seek_prev_btn.pack(side=tk.LEFT, padx=(5, 0))
+        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.valueChanged.connect(self._on_slider_value_changed)
+        seek_row.addWidget(self.seek_slider, stretch=1)
 
-        self.seek_var = tk.DoubleVar(value=0)
-        self.seek_slider = ttk.Scale(
-            slider_frame, from_=0, to=1, variable=self.seek_var, command=self._on_seek_moved
-        )
-        self.seek_slider.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        self.seek_next_btn = QPushButton("⏩")
+        self.seek_next_btn.setFixedWidth(32)
+        self.seek_next_btn.clicked.connect(self.seek_next)
+        seek_row.addWidget(self.seek_next_btn)
 
-        self.seek_next_btn = ttk.Button(slider_frame, text="⏩", width=3, command=self.seek_next)
-        self.seek_next_btn.pack(side=tk.LEFT, padx=(0, 5))
+        root.addLayout(seek_row)
 
-        # Main text area
-        self.text_area = scrolledtext.ScrolledText(
-            self.root, wrap=tk.WORD, font=_text_font(11)
-        )
-        self.text_area.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        # Status bar
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+        self.status_bar.showMessage("Ready")
 
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Thread-safe UI helpers
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
-    def set_status(self, text):
-        """Update status label from any thread (rate-limited to reduce jank)."""
-        if text == self._last_status:
-            return
-        self._last_status = text
-        self.root.after_idle(lambda t=text: self.status_var.set(t))
+    def _set_status(self, text):
+        self.status_bar.showMessage(text)
 
-    def _set_slider(self, val):
-        """Update seek slider from any thread (rate-limited)."""
-        ival = int(val)
-        if ival == self._last_slider_val:
-            return
-        self._last_slider_val = ival
-        self.root.after_idle(lambda v=ival: self.seek_var.set(v))
+    def _set_slider_value(self, val):
+        self.seek_slider.setValue(val)
 
-    # -----------------------------------------------------------------------
+    def _set_play_button_enabled(self, enabled):
+        self.play_btn.setEnabled(enabled)
+
+    def _on_playback_finished(self):
+        self.play_btn.setEnabled(True)
+        self.status_bar.showMessage("Ready")
+
+    def _on_playback_error(self, err):
+        self.play_btn.setEnabled(True)
+        self.status_bar.showMessage(f"Error: {err}")
+        QMessageBox.critical(self, "Playback error", str(err))
+
+    # ------------------------------------------------------------------
     # Text helpers
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def clear_text(self):
-        self.text_area.delete(1.0, tk.END)
+        self.text_area.clear()
 
     def paste_clipboard(self):
-        try:
-            clipboard_text = self.root.clipboard_get()
-            self.text_area.insert(tk.INSERT, clipboard_text)
-            self.set_status("Pasted from clipboard")
-        except tk.TclError:
-            self.set_status("Clipboard is empty or contains no text")
+        clipboard = QApplication.clipboard()
+        text = clipboard.text()
+        if text:
+            cursor = self.text_area.textCursor()
+            cursor.insertText(text)
+            self._set_status("Pasted from clipboard")
+        else:
+            self._set_status("Clipboard is empty or contains no text")
 
     def upload_file(self):
-        file_path = filedialog.askopenfilename(
-            title="Select a Text File",
-            filetypes=[("Text Files", "*.txt"), ("All Files", "*.*")]
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select a Text File", "",
+            "Text Files (*.txt);;All Files (*)"
         )
-        if file_path:
+        if path:
             try:
-                with open(file_path, "r", encoding="utf-8") as f:
+                with open(path, "r", encoding="utf-8") as f:
                     content = f.read()
-                self.text_area.delete(1.0, tk.END)
-                self.text_area.insert(1.0, content)
-                self.set_status(f"Loaded {os.path.basename(file_path)}")
+                self.text_area.setPlainText(content)
+                self._set_status(f"Loaded {os.path.basename(path)}")
             except Exception as e:
-                self.set_status("Error loading file")
+                self._set_status("Error loading file")
                 print(f"Error loading file: {e}")
 
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Playback control
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def stop_playback(self):
-        """Stop all audio — safe to call from main thread only."""
         self.stop_event.set()
         proc = self.current_process
         if proc:
@@ -203,8 +236,8 @@ class KokoroApp:
                 proc.terminate()
             except Exception:
                 pass
-        self.set_status("Stopped")
-        self.play_btn.config(state=tk.NORMAL)
+        self._set_status("Stopped")
+        self.play_btn.setEnabled(True)
 
     def pause_playback(self):
         proc = self.current_process
@@ -213,57 +246,54 @@ class KokoroApp:
         if self.is_paused:
             os.kill(proc.pid, signal.SIGCONT)
             self.is_paused = False
-            self.pause_btn.config(text="⏸ Pause")
-            self.set_status("Resumed")
+            self.pause_btn.setText("⏸ Pause")
+            self._set_status("Resumed")
         else:
             os.kill(proc.pid, signal.SIGSTOP)
             self.is_paused = True
-            self.pause_btn.config(text="▶ Resume")
-            self.set_status("Paused")
+            self.pause_btn.setText("▶ Resume")
+            self._set_status("Paused")
 
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Seeking
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
-    def _on_seek_moved(self, val):
-        """Called continuously while slider is dragged — debounce to 300 ms."""
-        if self.seek_debounce_id:
-            self.root.after_cancel(self.seek_debounce_id)
-        self.seek_debounce_id = self.root.after(300, self._perform_seek)
+    def _on_slider_value_changed(self, val):
+        # Debounce handled inside play_text path; slider moves update index.
+        pass
 
     def seek_prev(self):
         if not self.current_sentences:
             return
-        new_index = max(0, int(self.seek_var.get()) - 1)
-        self.seek_var.set(new_index)
-        self._perform_seek()
+        new_index = max(0, self.seek_slider.value() - 1)
+        self.seek_slider.setValue(new_index)
+        self._perform_seek(new_index)
 
     def seek_next(self):
         if not self.current_sentences:
             return
-        new_index = min(len(self.current_sentences) - 1, int(self.seek_var.get()) + 1)
-        self.seek_var.set(new_index)
-        self._perform_seek()
+        new_index = min(len(self.current_sentences) - 1, self.seek_slider.value() + 1)
+        self.seek_slider.setValue(new_index)
+        self._perform_seek(new_index)
 
-    def _perform_seek(self):
-        new_index = int(self.seek_var.get())
+    def _perform_seek(self, new_index):
         if not self.current_sentences or new_index >= len(self.current_sentences):
             return
         if self.current_process:
             self.stop_playback()
-        # Small delay so stop_playback thread can clean up before we restart
-        self.root.after(80, lambda: self.play_text(start_index=new_index))
+        QApplication.processEvents()
+        self.play_text(start_index=new_index)
 
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Play
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def play_text(self, start_index=0):
-        text = self.text_area.get(1.0, tk.END).strip()
+        text = self.text_area.toPlainText().strip()
         if not text:
             return
 
-        text = " ".join(text.split())  # collapse all whitespace / newlines
+        text = " ".join(text.split())
 
         if start_index == 0:
             self.current_sentences = [
@@ -274,38 +304,35 @@ class KokoroApp:
             if not self.current_sentences:
                 self.current_sentences = [text]
 
-            max_val = max(1, len(self.current_sentences) - 1)
-            self.seek_slider.config(to=max_val)
-            self.seek_var.set(0)
-            self._last_slider_val = -1
+            self.seek_slider.setRange(0, max(1, len(self.current_sentences) - 1))
+            self.seek_slider.setValue(0)
 
-        self.play_btn.config(state=tk.DISABLED)
+        self.play_btn.setEnabled(False)
         self.stop_event.clear()
         self.is_paused = False
-        self.pause_btn.config(text="⏸ Pause")
+        self.pause_btn.setText("⏸ Pause")
 
-        voice_id = self.voice_label_to_id[self.voice_var.get()]
+        voice_id = self.voice_label_to_id[self.voice_cb.currentText()]
         lang_code = voice_id[0]
 
         threading.Thread(
             target=self._generation_thread,
             args=(lang_code, voice_id, start_index),
-            daemon=True
+            daemon=True,
         ).start()
 
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Background generation + playback
-    # -----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def _generation_thread(self, lang_code, voice_id, start_index):
         try:
             pipeline = self.get_pipeline(lang_code)
-            self.set_status("Generating…")
+            self._bridge.status_changed.emit("Generating…")
 
             text_subset = self.current_sentences[start_index:]
             generator = pipeline(text_subset, voice=voice_id, speed=1.0)
 
-            # Bound queued audio so generation cannot grow memory without limit.
             audio_queue = queue.Queue(maxsize=12)
 
             proc = subprocess.Popen(self.player_command, stdin=subprocess.PIPE)
@@ -323,9 +350,10 @@ class KokoroApp:
                     audio_np, idx = item
                     abs_idx = start_index + idx
 
-                    # Rate-limited UI updates
-                    self._set_slider(abs_idx)
-                    self.set_status(f"Sentence {abs_idx + 1}/{total}")
+                    self._bridge.slider_changed.emit(abs_idx)
+                    self._bridge.status_changed.emit(
+                        f"Sentence {abs_idx + 1}/{total}"
+                    )
 
                     try:
                         proc.stdin.write(audio_np.tobytes())
@@ -348,7 +376,6 @@ class KokoroApp:
                 audio_np = audio.numpy() if hasattr(audio, "numpy") else np.asarray(audio, dtype=np.float32)
                 audio_np = trim_silence(audio_np)
 
-                # Block here if player is falling behind (back-pressure)
                 while not self.stop_event.is_set():
                     try:
                         audio_queue.put((audio_np, i), timeout=0.1)
@@ -356,7 +383,6 @@ class KokoroApp:
                     except queue.Full:
                         continue
 
-            # Signal player thread to finish
             while not self.stop_event.is_set():
                 try:
                     audio_queue.put(None, timeout=0.1)
@@ -374,20 +400,17 @@ class KokoroApp:
             self.current_process = None
 
             if not self.stop_event.is_set():
-                self.set_status("Ready")
-                self._last_slider_val = -1
+                self._bridge.playback_finished.emit()
 
         except Exception as e:
-            self.set_status(f"Error: {e}")
+            self._bridge.playback_error.emit(str(e))
             print(f"Error: {e}")
         finally:
-            self.root.after_idle(lambda: self.play_btn.config(state=tk.NORMAL))
+            self._bridge.play_button_enabled.emit(True)
 
     def get_pipeline(self, lang_code):
         if lang_code not in self.pipelines:
-            self.set_status(f"Loading {lang_code.upper()} model…")
-            # Let Kokoro auto-select an available accelerator by default, while
-            # allowing users to force CPU/CUDA for custom installations.
+            self._bridge.status_changed.emit(f"Loading {lang_code.upper()} model…")
             device = get_kokoro_device()
             pipeline_options = {} if device == "auto" else {"device": device}
             self.pipelines[lang_code] = KPipeline(

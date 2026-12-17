@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kokoro-tts-desktop"
+version = "0.1.0"
+description = "A local desktop interface for Kokoro text-to-speech"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "kokoro>=0.9.4",
+    "soundfile>=0.14.0",
+    "numpy",
+]
+
+[project.optional-dependencies]
+# Kokoro installs English G2P by default; these extras enable Japanese/Chinese.
+all-languages = ["misaki[ja,zh]>=0.9.4"]
+
+[project.scripts]
+kokoro-tts = "kokoro_tts.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["kokoro_tts*"]

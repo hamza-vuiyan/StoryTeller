@@ -1,0 +1,16 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Run Kokoro TTS",
+			"type": "shell",
+			"command": "/home/amir/GitRepos/kokoro/.venv/bin/python",
+			"args": [
+				"-m",
+				"kokoro_tts"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		}
+	]
+}

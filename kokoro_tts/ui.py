@@ -11,12 +11,12 @@ from pathlib import Path
 
 import numpy as np
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject
+from PyQt6.QtCore import Qt, pyqtSignal, QObject
 from PyQt6.QtGui import QFont, QFontInfo, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QComboBox, QPushButton, QTextEdit, QSlider, QFrame,
-    QFileDialog, QStatusBar, QMessageBox, QSizePolicy, QLineEdit,
+    QFileDialog, QStatusBar, QMessageBox, QLineEdit,
     QMenuBar, QDialog, QDialogButtonBox, QFormLayout
 )
 
@@ -293,9 +293,7 @@ class KokoroApp(QMainWindow):
         QShortcut(QKeySequence.StandardKey.Open, self, self.upload_file)
 
     def _toggle_play_pause(self):
-        if self.current_process and self.is_paused:
-            self.pause_playback()
-        elif self.current_process and not self.is_paused:
+        if self.current_process:
             self.pause_playback()
         else:
             self.play_text()

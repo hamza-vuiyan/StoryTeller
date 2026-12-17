@@ -1,3 +1,2 @@
 # Install this project and the dependencies declared in pyproject.toml.
-PyQt6>=6.5
 -e .[all-languages]

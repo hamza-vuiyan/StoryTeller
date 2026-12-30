@@ -13,9 +13,11 @@ kokoro/
 │   ├── audio.py            # Audio player selection and silence trimming
 │   ├── config.py           # Runtime environment configuration
 │   ├── library.py          # Saved-text library backed by .txt files
+│   ├── voice_store.py      # Installed voice list, aliases, cache cleanup
 │   └── voices.py           # All 54 built-in voice labels and identifiers
 ├── tests/
-│   └── test_library.py     # Saved-text library tests
+│   ├── test_library.py     # Saved-text library tests
+│   └── test_voice_store.py # Voice management and cache cleanup tests
 ├── pyproject.toml          # Package metadata and console command
 ├── requirements.txt        # Editable project install
 ├── scripts/
@@ -121,13 +123,22 @@ Saving identical content when no entry is active reuses the existing entry inste
 
 The **Saved Texts** sidebar lists entries newest first. Click an entry to load it into the editor, then use the main **Play** button to listen. Use **Rename** to change its file name or **Delete** to remove it after confirmation.
 
+## Voice management
+
+Use **Manage Voices…** in the voice row or Settings menu to curate which built-in Kokoro voices appear in the app. The dialog has two searchable views:
+
+- **Installed Voices** — the voices shown in the main dropdown and default-voice selector. **Rename** changes only the display name; **Delete** removes a voice from the installed list and also deletes its cached `.pt` file from the Hugging Face cache if it was downloaded. Shared model files and other voices are left untouched. At least one voice must remain installed.
+- **Full Catalog** — all built-in Kokoro voices. **Install** adds an available voice to the installed list using its default display name, with no naming prompt.
+
+On first run after this feature, the installed list starts with `am_adam` and `af_heart`, plus any previously saved default/last-used voice. Voice selection and display-name aliases are stored in `$XDG_DATA_HOME/kokoro_tts/voices.json` (default `~/.local/share/kokoro_tts/voices.json`). Installing only adds a voice to the app list; its model file is still downloaded lazily on first playback. Importing external or custom voice models is not supported yet.
+
 ## Features
 
 - Local Kokoro synthesis with streaming playback.
 - Sentence-level navigation, pause, and stop controls.
 - Text entry, paste, and `.txt` file loading.
 - Saved text library sidebar: save, open, play, rename, and delete reusable texts.
-- Searchable voice list with all 54 built-in voices.
+- Searchable installed-voice list backed by a full 54-voice catalog, with install, rename, and delete management.
 - Settings dialog to choose a default voice (persisted between runs).
 - Keyboard shortcuts: Space (play/pause), Esc (stop), Ctrl+V (paste), Ctrl+O (open file).
 - Unicode-aware text area (PyQt6/HarfBuzz), so complex scripts such as Devanagari render correctly.

@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
     QLabel, QComboBox, QPushButton, QTextEdit, QSlider, QFrame,
     QFileDialog, QStatusBar, QMessageBox, QLineEdit,
     QMenuBar, QDialog, QDialogButtonBox, QFormLayout,
-    QListWidget, QListWidgetItem, QInputDialog
+    QListWidget, QListWidgetItem, QInputDialog, QTabWidget
 )
 
 from kokoro import KPipeline
@@ -28,7 +28,10 @@ from .library import (
     create_blank_entry, default_title, delete_entry, get_library_dir,
     list_entries, load_text, rename_entry, save_text, update_entry
 )
-from .voices import VOICES, VOICE_TRAITS
+from .voice_store import VoiceStore, delete_cached_voice
+from .voices import (
+    DEFAULT_VOICE_ID, language_code_for, language_label_for
+)
 
 _SETTINGS_PATH = Path.home() / ".kokoro_tts_settings.json"
 _DEVANAGARI_FONT_FAMILIES = (
@@ -66,7 +69,7 @@ def _save_settings(settings):
 class _SettingsDialog(QDialog):
     """Dialog for setting the default voice model and other preferences."""
 
-    def __init__(self, voices, voice_traits, current_default, parent=None):
+    def __init__(self, voice_store, current_default, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setMinimumWidth(400)
@@ -76,20 +79,13 @@ class _SettingsDialog(QDialog):
         form = QFormLayout()
 
         self.default_voice_cb = QComboBox()
-        self.default_voice_label_to_id = {}
-        for name, voice_id in voices.items():
-            label = (
-                f"{name} {voice_traits[voice_id]}"
-                if voice_id in voice_traits
-                else name
+        for voice_id in voice_store.installed_ids:
+            self.default_voice_cb.addItem(
+                voice_store.label(voice_id), voice_id
             )
-            self.default_voice_cb.addItem(label, voice_id)
-            self.default_voice_label_to_id[label] = voice_id
-        if current_default in self.default_voice_label_to_id.values():
-            for label, vid in self.default_voice_label_to_id.items():
-                if vid == current_default:
-                    self.default_voice_cb.setCurrentText(label)
-                    break
+        index = self.default_voice_cb.findData(current_default)
+        if index >= 0:
+            self.default_voice_cb.setCurrentIndex(index)
         form.addRow("Default voice:", self.default_voice_cb)
 
         layout.addLayout(form)
@@ -104,6 +100,245 @@ class _SettingsDialog(QDialog):
 
     def selected_voice_id(self):
         return self.default_voice_cb.currentData()
+
+
+class _ManageVoicesDialog(QDialog):
+    """Manage installed voices, their display names, and full catalog."""
+
+    voices_changed = pyqtSignal()
+    voice_deleted = pyqtSignal(str)
+
+    def __init__(self, voice_store, parent=None):
+        super().__init__(parent)
+        self.voice_store = voice_store
+        self.setWindowTitle("Manage Voices")
+        self.resize(620, 480)
+        self.setMinimumSize(520, 380)
+
+        layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, stretch=1)
+
+        self._build_installed_tab()
+        self._build_catalog_tab()
+
+        self.status_label = QLabel("")
+        layout.addWidget(self.status_label)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.accept)
+        layout.addWidget(buttons)
+
+        self._refresh_installed()
+        self._refresh_catalog()
+
+    def _build_installed_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        self.installed_filter = QLineEdit()
+        self.installed_filter.setPlaceholderText("Filter installed voices…")
+        self.installed_filter.setClearButtonEnabled(True)
+        self.installed_filter.textChanged.connect(self._refresh_installed)
+        layout.addWidget(self.installed_filter)
+
+        self.installed_list = QListWidget()
+        self.installed_list.itemSelectionChanged.connect(
+            self._update_installed_buttons
+        )
+        layout.addWidget(self.installed_list, stretch=1)
+
+        buttons = QHBoxLayout()
+        self.rename_voice_btn = QPushButton("Rename")
+        self.rename_voice_btn.clicked.connect(self._rename_selected)
+        buttons.addWidget(self.rename_voice_btn)
+
+        self.delete_voice_btn = QPushButton("Delete")
+        self.delete_voice_btn.clicked.connect(self._delete_selected)
+        buttons.addWidget(self.delete_voice_btn)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+
+        self.tabs.addTab(tab, "Installed Voices")
+        self._update_installed_buttons()
+
+    def _build_catalog_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        self.catalog_filter = QLineEdit()
+        self.catalog_filter.setPlaceholderText("Filter full catalog…")
+        self.catalog_filter.setClearButtonEnabled(True)
+        self.catalog_filter.textChanged.connect(self._refresh_catalog)
+        layout.addWidget(self.catalog_filter)
+
+        self.catalog_list = QListWidget()
+        self.catalog_list.itemSelectionChanged.connect(
+            self._update_catalog_buttons
+        )
+        layout.addWidget(self.catalog_list, stretch=1)
+
+        buttons = QHBoxLayout()
+        self.install_voice_btn = QPushButton("Install")
+        self.install_voice_btn.clicked.connect(self._install_selected)
+        buttons.addWidget(self.install_voice_btn)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+
+        self.tabs.addTab(tab, "Full Catalog")
+        self._update_catalog_buttons()
+
+    @staticmethod
+    def _selected_id(list_widget):
+        item = list_widget.currentItem()
+        if item is None:
+            return None
+        return item.data(Qt.ItemDataRole.UserRole)
+
+    def _refresh_installed(self):
+        selected_id = self._selected_id(self.installed_list)
+        query = self.installed_filter.text().strip().lower()
+        self.installed_list.blockSignals(True)
+        self.installed_list.clear()
+        selected_item = None
+        for voice_id in self.voice_store.installed_ids:
+            label = self.voice_store.label(voice_id)
+            language = language_label_for(voice_id)
+            haystack = f"{label} {voice_id} {language}".lower()
+            if query and query not in haystack:
+                continue
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, voice_id)
+            item.setToolTip(f"{voice_id} · {language}")
+            self.installed_list.addItem(item)
+            if voice_id == selected_id:
+                selected_item = item
+        if selected_item is not None:
+            self.installed_list.setCurrentItem(selected_item)
+        self.installed_list.blockSignals(False)
+        self._update_installed_buttons()
+
+    def _refresh_catalog(self):
+        selected_id = self._selected_id(self.catalog_list)
+        query = self.catalog_filter.text().strip().lower()
+        self.catalog_list.blockSignals(True)
+        self.catalog_list.clear()
+        selected_item = None
+        for voice_id in self.voice_store.catalog_ids:
+            label = self.voice_store.label(voice_id)
+            language = language_label_for(voice_id)
+            installed = self.voice_store.is_installed(voice_id)
+            haystack = f"{label} {voice_id} {language}".lower()
+            if query and query not in haystack:
+                continue
+            text = f"{label}  (Installed)" if installed else label
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, voice_id)
+            item.setToolTip(f"{voice_id} · {language}")
+            self.catalog_list.addItem(item)
+            if voice_id == selected_id:
+                selected_item = item
+        if selected_item is not None:
+            self.catalog_list.setCurrentItem(selected_item)
+        self.catalog_list.blockSignals(False)
+        self._update_catalog_buttons()
+
+    def _update_installed_buttons(self):
+        selected_id = self._selected_id(self.installed_list)
+        has_selection = selected_id is not None
+        can_delete = (
+            has_selection
+            and len(self.voice_store.installed_ids) > 1
+        )
+        self.rename_voice_btn.setEnabled(has_selection)
+        self.delete_voice_btn.setEnabled(can_delete)
+        if has_selection and not can_delete:
+            self.delete_voice_btn.setToolTip(
+                "At least one voice must remain installed"
+            )
+        else:
+            self.delete_voice_btn.setToolTip("")
+
+    def _update_catalog_buttons(self):
+        voice_id = self._selected_id(self.catalog_list)
+        can_install = (
+            voice_id is not None
+            and not self.voice_store.is_installed(voice_id)
+        )
+        self.install_voice_btn.setEnabled(can_install)
+
+    def _install_selected(self):
+        voice_id = self._selected_id(self.catalog_list)
+        if voice_id is None:
+            return
+        try:
+            installed = self.voice_store.install(voice_id)
+        except (OSError, ValueError) as e:
+            QMessageBox.critical(self, "Install error", str(e))
+            return
+        if not installed:
+            return
+        name = self.voice_store.label(voice_id)
+        self.status_label.setText(f'Installed "{name}"')
+        self._refresh_installed()
+        self._refresh_catalog()
+        self.voices_changed.emit()
+
+    def _rename_selected(self):
+        voice_id = self._selected_id(self.installed_list)
+        if voice_id is None:
+            return
+        current_name = self.voice_store.display_name(voice_id)
+        new_name, ok = QInputDialog.getText(
+            self, "Rename Voice", "Display name:",
+            QLineEdit.EchoMode.Normal, current_name
+        )
+        if not ok:
+            return
+        try:
+            cleaned = self.voice_store.rename(voice_id, new_name)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Rename error", str(e))
+            return
+        self.status_label.setText(f'Renamed to "{cleaned}"')
+        self._refresh_installed()
+        self._refresh_catalog()
+        self.voices_changed.emit()
+
+    def _delete_selected(self):
+        voice_id = self._selected_id(self.installed_list)
+        if voice_id is None:
+            return
+        name = self.voice_store.display_name(voice_id)
+        answer = QMessageBox.question(
+            self,
+            "Delete Voice",
+            (
+                f'Delete "{name}" from installed voices?\n\n'
+                "This also deletes its cached model file from the Hugging "
+                "Face cache if it has been downloaded. You can reinstall it "
+                "later from the full catalog."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.voice_store.remove(voice_id)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Delete error", str(e))
+            return
+
+        cached_removed = delete_cached_voice(voice_id)
+        self.voice_deleted.emit(voice_id)
+        self._refresh_installed()
+        self._refresh_catalog()
+        message = f'Deleted "{name}"'
+        if cached_removed:
+            message += " and removed its cached model file"
+        self.status_label.setText(message)
+        self.voices_changed.emit()
 
 
 class _Bridge(QObject):
@@ -131,6 +366,13 @@ class KokoroApp(QMainWindow):
         self.player_command = get_player_command()
 
         self._settings = _load_settings()
+        initial_voice = (
+            self._settings.get("default_voice")
+            or self._settings.get("voice")
+            or DEFAULT_VOICE_ID
+        )
+        self._voice_store = VoiceStore(initial_voice=initial_voice)
+        self._current_voice_id = None
         self._library_dir = get_library_dir()
         self._active_saved_path = None
 
@@ -161,6 +403,8 @@ class KokoroApp(QMainWindow):
         menu_bar = QMenuBar()
         self.setMenuBar(menu_bar)
         settings_menu = menu_bar.addMenu("&Settings")
+        manage_voices_action = settings_menu.addAction("Manage Voices…")
+        manage_voices_action.triggered.connect(self._open_voice_manager)
         settings_action = settings_menu.addAction("Preferences…")
         settings_action.triggered.connect(self._open_settings)
 
@@ -179,26 +423,21 @@ class KokoroApp(QMainWindow):
         voice_label.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         voice_row.addWidget(voice_label)
 
-        self.voice_label_to_id = {
-            f"{name} {VOICE_TRAITS[voice_id]}" if voice_id in VOICE_TRAITS else name: voice_id
-            for name, voice_id in VOICES.items()
-        }
-        default_voice_label = next(
-            name for name, voice_id in VOICES.items() if voice_id == "am_adam"
-        )
-
         self.voice_filter = QLineEdit()
-        self.voice_filter.setPlaceholderText("Filter voices…")
+        self.voice_filter.setPlaceholderText("Filter installed voices…")
         self.voice_filter.setClearButtonEnabled(True)
         self.voice_filter.textChanged.connect(self._filter_voices)
         voice_row.addWidget(self.voice_filter)
 
         self.voice_cb = QComboBox()
-        self.voice_cb.addItems(list(self.voice_label_to_id))
-        self.voice_cb.setCurrentText(default_voice_label)
         self.voice_cb.setMinimumWidth(320)
         voice_row.addWidget(self.voice_cb)
+
+        self.manage_voices_btn = QPushButton("Manage Voices…")
+        self.manage_voices_btn.clicked.connect(self._open_voice_manager)
+        voice_row.addWidget(self.manage_voices_btn)
         voice_row.addStretch()
+        self._populate_voice_combo()
         layout.addLayout(voice_row)
 
         # Separator
@@ -331,13 +570,11 @@ class KokoroApp(QMainWindow):
         # Prefer explicit default voice, fall back to last-used voice, then am_adam
         default_voice = self._settings.get("default_voice")
         last_voice = self._settings.get("voice")
-        startup_voice = default_voice or last_voice or "am_adam"
+        startup_voice = default_voice or last_voice or DEFAULT_VOICE_ID
 
-        if startup_voice in self.voice_label_to_id.values():
-            for label, vid in self.voice_label_to_id.items():
-                if vid == startup_voice:
-                    self.voice_cb.setCurrentText(label)
-                    break
+        if not self._select_voice_combo(startup_voice):
+            if self.voice_cb.count() > 0:
+                self.voice_cb.setCurrentIndex(0)
 
         text = self._settings.get("text", "")
         if text:
@@ -348,9 +585,7 @@ class KokoroApp(QMainWindow):
             self.restoreGeometry(geometry.encode("latin-1"))
 
     def _save_current_settings(self):
-        self._settings["voice"] = self.voice_label_to_id.get(
-            self.voice_cb.currentText()
-        )
+        self._settings["voice"] = self._selected_voice_id()
         self._settings["text"] = self.text_area.toPlainText()
         self._settings["geometry"] = self.saveGeometry().data().decode("latin-1")
         _save_settings(self._settings)
@@ -369,37 +604,98 @@ class KokoroApp(QMainWindow):
 
     def _open_settings(self):
         default_voice = self._settings.get("default_voice")
-        dialog = _SettingsDialog(
-            VOICES, VOICE_TRAITS, default_voice, self
-        )
+        dialog = _SettingsDialog(self._voice_store, default_voice, self)
         if dialog.exec():
             selected = dialog.selected_voice_id()
+            if not selected:
+                return
             self._settings["default_voice"] = selected
             _save_settings(self._settings)
-            # Apply the new default voice to the combo box
-            for label, vid in self.voice_label_to_id.items():
-                if vid == selected:
-                    self.voice_cb.setCurrentText(label)
-                    break
-            self._set_status(f"Default voice set to {selected}")
-
-    # ------------------------------------------------------------------
-    # Voice filter
-    # ------------------------------------------------------------------
-
-    def _filter_voices(self, text):
-        text = text.lower().strip()
-        self.voice_cb.clear()
-        for name, voice_id in VOICES.items():
-            label = (
-                f"{name} {VOICE_TRAITS[voice_id]}"
-                if voice_id in VOICE_TRAITS
-                else name
+            self._select_voice_combo(selected)
+            self._set_status(
+                f"Default voice set to {self._voice_store.display_name(selected)}"
             )
-            if not text or text in label.lower() or text in voice_id.lower():
-                self.voice_cb.addItem(label, voice_id)
-        if self.voice_cb.count() > 0:
+
+    def _open_voice_manager(self):
+        dialog = _ManageVoicesDialog(self._voice_store, self)
+        dialog.voice_deleted.connect(self._on_voice_deleted)
+        dialog.voices_changed.connect(self._refresh_voices_ui)
+        dialog.exec()
+        self._refresh_voices_ui()
+
+    # ------------------------------------------------------------------
+    # Voice selection / management
+    # ------------------------------------------------------------------
+
+    def _selected_voice_id(self):
+        return self.voice_cb.currentData()
+
+    def _select_voice_combo(self, voice_id):
+        index = self.voice_cb.findData(voice_id)
+        if index < 0:
+            return False
+        self.voice_cb.setCurrentIndex(index)
+        return True
+
+    def _populate_voice_combo(self, preserve_id=None):
+        if preserve_id is None:
+            preserve_id = self._selected_voice_id()
+        query = self.voice_filter.text().strip().lower()
+        self.voice_cb.clear()
+        selected_index = -1
+        for voice_id in self._voice_store.installed_ids:
+            label = self._voice_store.label(voice_id)
+            language = language_label_for(voice_id)
+            haystack = f"{label} {voice_id} {language}".lower()
+            if query and query not in haystack:
+                continue
+            self.voice_cb.addItem(label, voice_id)
+            index = self.voice_cb.count() - 1
+            self.voice_cb.setItemData(
+                index,
+                f"{voice_id} · {language}",
+                Qt.ItemDataRole.ToolTipRole,
+            )
+            if voice_id == preserve_id:
+                selected_index = index
+        if selected_index >= 0:
+            self.voice_cb.setCurrentIndex(selected_index)
+        elif self.voice_cb.count() > 0:
             self.voice_cb.setCurrentIndex(0)
+
+    def _filter_voices(self, _text):
+        current_id = self._selected_voice_id()
+        self._populate_voice_combo(preserve_id=current_id)
+
+    def _on_voice_deleted(self, voice_id):
+        if self._current_voice_id == voice_id and (
+            self.current_process is not None or not self.play_btn.isEnabled()
+        ):
+            self.stop_playback()
+            self._current_voice_id = None
+        for pipeline in self.pipelines.values():
+            voices = getattr(pipeline, "voices", None)
+            if isinstance(voices, dict):
+                voices.pop(voice_id, None)
+
+    def _refresh_voices_ui(self):
+        current_id = self._selected_voice_id()
+        if not self._voice_store.is_installed(current_id):
+            current_id = None
+        self._populate_voice_combo(preserve_id=current_id)
+        if self.voice_cb.count() == 0 and self._voice_store.installed_ids:
+            self.voice_filter.clear()
+            self._populate_voice_combo(preserve_id=current_id)
+        if self.voice_cb.count() == 0:
+            return
+        default_voice = self._settings.get("default_voice")
+        if not self._voice_store.is_installed(default_voice):
+            new_default = (
+                self._selected_voice_id()
+                or self._voice_store.installed_ids[0]
+            )
+            self._settings["default_voice"] = new_default
+            _save_settings(self._settings)
 
     # ------------------------------------------------------------------
     # Thread-safe UI helpers
@@ -754,8 +1050,12 @@ class KokoroApp(QMainWindow):
         self.is_paused = False
         self.pause_btn.setText("⏸ Pause")
 
-        voice_id = self.voice_label_to_id[self.voice_cb.currentText()]
-        lang_code = voice_id[0]
+        voice_id = self._selected_voice_id()
+        if not voice_id:
+            self._set_status("No voice selected")
+            return
+        self._current_voice_id = voice_id
+        lang_code = language_code_for(voice_id)
 
         threading.Thread(
             target=self._generation_thread,

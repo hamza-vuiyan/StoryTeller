@@ -12,7 +12,10 @@ kokoro/
 │   ├── ui.py               # PyQt6 interface and playback coordination
 │   ├── audio.py            # Audio player selection and silence trimming
 │   ├── config.py           # Runtime environment configuration
+│   ├── library.py          # Saved-text library backed by .txt files
 │   └── voices.py           # All 54 built-in voice labels and identifiers
+├── tests/
+│   └── test_library.py     # Saved-text library tests
 ├── pyproject.toml          # Package metadata and console command
 ├── requirements.txt        # Editable project install
 ├── scripts/
@@ -110,11 +113,20 @@ KOKORO_DEVICE=cuda python app.py
 
 The install includes the Japanese and Mandarin G2P extras, so all listed language voices can be used. The install scripts also download the UniDic dictionary required by the Japanese G2P frontend; the English frontend downloads `en_core_web_sm` automatically on first use if it is missing. The first synthesis downloads the Kokoro model and required voice data. Subsequent runs use the local cache. The source and instructions are shared; each user installs the PyTorch build that matches their own hardware rather than relying on one oversized, hardware-specific binary.
 
+## Saved text library
+
+Use the **+** button at the top right of the **Saved Texts** section to create a new blank entry and open it in the editor. Use **Save Text** to keep the current editor content as a named entry: when a saved entry is active, saving updates that entry (and renames it if you change the title); otherwise it creates a new entry. Saved texts are stored as individual UTF-8 `.txt` files in `$XDG_DATA_HOME/kokoro_tts/saved_texts` (default `~/.local/share/kokoro_tts/saved_texts`), so they are easy to inspect or back up. Duplicate titles receive a numeric suffix instead of overwriting existing files.
+
+Saving identical content when no entry is active reuses the existing entry instead of creating a duplicate file. Different content under an existing title gets a numeric suffix instead of overwriting the original.
+
+The **Saved Texts** sidebar lists entries newest first. Click an entry to load it into the editor, then use the main **Play** button to listen. Use **Rename** to change its file name or **Delete** to remove it after confirmation.
+
 ## Features
 
 - Local Kokoro synthesis with streaming playback.
 - Sentence-level navigation, pause, and stop controls.
 - Text entry, paste, and `.txt` file loading.
+- Saved text library sidebar: save, open, play, rename, and delete reusable texts.
 - Searchable voice list with all 54 built-in voices.
 - Settings dialog to choose a default voice (persisted between runs).
 - Keyboard shortcuts: Space (play/pause), Esc (stop), Ctrl+V (paste), Ctrl+O (open file).

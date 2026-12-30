@@ -17,12 +17,17 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QComboBox, QPushButton, QTextEdit, QSlider, QFrame,
     QFileDialog, QStatusBar, QMessageBox, QLineEdit,
-    QMenuBar, QDialog, QDialogButtonBox, QFormLayout
+    QMenuBar, QDialog, QDialogButtonBox, QFormLayout,
+    QListWidget, QListWidgetItem, QInputDialog
 )
 
 from kokoro import KPipeline
 from .audio import get_player_command, trim_silence
 from .config import get_kokoro_device
+from .library import (
+    create_blank_entry, default_title, delete_entry, get_library_dir,
+    list_entries, load_text, rename_entry, save_text, update_entry
+)
 from .voices import VOICES, VOICE_TRAITS
 
 _SETTINGS_PATH = Path.home() / ".kokoro_tts_settings.json"
@@ -115,8 +120,8 @@ class KokoroApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Kokoro TTS")
-        self.resize(700, 560)
-        self.setMinimumSize(500, 400)
+        self.resize(900, 600)
+        self.setMinimumSize(760, 450)
 
         self.pipelines = {}
         self.stop_event = threading.Event()
@@ -126,6 +131,8 @@ class KokoroApp(QMainWindow):
         self.player_command = get_player_command()
 
         self._settings = _load_settings()
+        self._library_dir = get_library_dir()
+        self._active_saved_path = None
 
         self._bridge = _Bridge()
         self._bridge.status_changed.connect(self._set_status)
@@ -137,6 +144,7 @@ class KokoroApp(QMainWindow):
         self._build_ui()
         self._apply_settings()
         self._install_shortcuts()
+        self.refresh_saved_texts()
 
     # ------------------------------------------------------------------
     # UI construction
@@ -155,6 +163,15 @@ class KokoroApp(QMainWindow):
         settings_menu = menu_bar.addMenu("&Settings")
         settings_action = settings_menu.addAction("Preferences…")
         settings_action.triggered.connect(self._open_settings)
+
+        content = QHBoxLayout()
+        content.setSpacing(10)
+        content.addWidget(self._build_library_panel())
+
+        editor = QWidget()
+        layout = QVBoxLayout(editor)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
         # Voice row
         voice_row = QHBoxLayout()
@@ -182,19 +199,19 @@ class KokoroApp(QMainWindow):
         self.voice_cb.setMinimumWidth(320)
         voice_row.addWidget(self.voice_cb)
         voice_row.addStretch()
-        root.addLayout(voice_row)
+        layout.addLayout(voice_row)
 
         # Separator
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setFrameShadow(QFrame.Shadow.Sunken)
-        root.addWidget(sep)
+        layout.addWidget(sep)
 
         # Text area
         self.text_area = QTextEdit()
         self.text_area.setFont(_text_font(11))
         self.text_area.setAcceptRichText(False)
-        root.addWidget(self.text_area, stretch=1)
+        layout.addWidget(self.text_area, stretch=1)
 
         # Transport buttons
         transport = QHBoxLayout()
@@ -224,8 +241,12 @@ class KokoroApp(QMainWindow):
         self.upload_btn.clicked.connect(self.upload_file)
         transport.addWidget(self.upload_btn)
 
+        self.save_btn = QPushButton("Save Text")
+        self.save_btn.clicked.connect(self.save_current_text)
+        transport.addWidget(self.save_btn)
+
         transport.addStretch()
-        root.addLayout(transport)
+        layout.addLayout(transport)
 
         # Seek row
         seek_row = QHBoxLayout()
@@ -247,12 +268,60 @@ class KokoroApp(QMainWindow):
         self.seek_next_btn.clicked.connect(self.seek_next)
         seek_row.addWidget(self.seek_next_btn)
 
-        root.addLayout(seek_row)
+        layout.addLayout(seek_row)
+        content.addWidget(editor, stretch=1)
+        root.addLayout(content, stretch=1)
 
         # Status bar
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("Ready")
+
+    def _build_library_panel(self):
+        panel = QFrame()
+        panel.setFrameShape(QFrame.Shape.StyledPanel)
+        panel.setMinimumWidth(190)
+        panel.setMaximumWidth(240)
+
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setSpacing(4)
+        heading = QLabel("Saved Texts")
+        heading.setStyleSheet("font-weight: 600;")
+        header.addWidget(heading)
+        header.addStretch()
+
+        self.add_saved_btn = QPushButton("+")
+        self.add_saved_btn.setFixedSize(24, 24)
+        self.add_saved_btn.setToolTip("New blank text")
+        self.add_saved_btn.clicked.connect(self.create_new_saved_text)
+        header.addWidget(self.add_saved_btn)
+        layout.addLayout(header)
+
+        self.saved_list = QListWidget()
+        self.saved_list.itemClicked.connect(
+            lambda _item: self.open_selected_saved()
+        )
+        self.saved_list.itemSelectionChanged.connect(
+            self._update_library_buttons
+        )
+        layout.addWidget(self.saved_list, stretch=1)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(4)
+        self.rename_saved_btn = QPushButton("Rename")
+        self.rename_saved_btn.clicked.connect(self.rename_selected_saved)
+        buttons.addWidget(self.rename_saved_btn)
+
+        self.delete_saved_btn = QPushButton("Delete")
+        self.delete_saved_btn.clicked.connect(self.delete_selected_saved)
+        buttons.addWidget(self.delete_saved_btn)
+        layout.addLayout(buttons)
+        self._update_library_buttons()
+        return panel
 
     # ------------------------------------------------------------------
     # Settings / shortcuts
@@ -360,6 +429,7 @@ class KokoroApp(QMainWindow):
 
     def clear_text(self):
         self.text_area.clear()
+        self._active_saved_path = None
 
     def paste_clipboard(self):
         clipboard = QApplication.clipboard()
@@ -381,10 +451,221 @@ class KokoroApp(QMainWindow):
                 with open(path, "r", encoding="utf-8") as f:
                     content = f.read()
                 self.text_area.setPlainText(content)
+                self._active_saved_path = None
                 self._set_status(f"Loaded {os.path.basename(path)}")
             except Exception as e:
                 self._set_status("Error loading file")
                 print(f"Error loading file: {e}")
+
+    # ------------------------------------------------------------------
+    # Saved text library
+    # ------------------------------------------------------------------
+
+    def refresh_saved_texts(self, select_path=None):
+        self.saved_list.clear()
+        try:
+            entries = list_entries(self._library_dir)
+        except OSError as e:
+            entries = []
+            self._set_status(f"Could not read saved texts: {e}")
+
+        selected_item = None
+        selected_resolved = (
+            Path(select_path).resolve() if select_path is not None else None
+        )
+        for path in entries:
+            item = QListWidgetItem(path.stem)
+            item.setData(Qt.ItemDataRole.UserRole, str(path))
+            item.setToolTip(str(path))
+            self.saved_list.addItem(item)
+            if selected_resolved is not None and path.resolve() == selected_resolved:
+                selected_item = item
+
+        if selected_item is not None:
+            self.saved_list.setCurrentItem(selected_item)
+        self._update_library_buttons()
+
+    def _selected_saved_path(self):
+        item = self.saved_list.currentItem()
+        if item is None:
+            return None
+        data = item.data(Qt.ItemDataRole.UserRole)
+        return Path(data) if data else None
+
+    def _update_library_buttons(self):
+        enabled = self.saved_list.currentItem() is not None
+        self.rename_saved_btn.setEnabled(enabled)
+        self.delete_saved_btn.setEnabled(enabled)
+
+    def create_new_saved_text(self):
+        try:
+            path = create_blank_entry("Untitled", directory=self._library_dir)
+        except (OSError, ValueError) as e:
+            self._set_status("Error creating new text")
+            QMessageBox.critical(self, "New text error", str(e))
+            return
+
+        self._active_saved_path = path.resolve()
+        self.refresh_saved_texts(select_path=path)
+        self.text_area.clear()
+        self._set_status(f'Created "{path.stem}"')
+
+    def save_current_text(self):
+        text = self.text_area.toPlainText()
+        if not text.strip():
+            self._set_status("Nothing to save")
+            return
+
+        active_path = self._active_saved_path
+        if active_path is not None and not active_path.exists():
+            active_path = None
+            self._active_saved_path = None
+
+        suggested = (
+            active_path.stem if active_path is not None else default_title(text)
+        )
+        title, ok = QInputDialog.getText(
+            self, "Save Text", "Title:", QLineEdit.EchoMode.Normal, suggested
+        )
+        if not ok:
+            return
+        title = title.strip() or suggested
+
+        if active_path is not None:
+            try:
+                path = update_entry(
+                    active_path, text, title=title, directory=self._library_dir
+                )
+            except FileExistsError as e:
+                self._set_status("A saved text with that title already exists")
+                QMessageBox.warning(self, "Save error", str(e))
+                return
+            except FileNotFoundError:
+                self._active_saved_path = None
+                active_path = None
+            except (OSError, ValueError) as e:
+                self._set_status("Error saving text")
+                QMessageBox.critical(self, "Save error", str(e))
+                return
+            else:
+                self._active_saved_path = path.resolve()
+                self.refresh_saved_texts(select_path=path)
+                self._set_status(f'Saved "{path.stem}"')
+                return
+
+        try:
+            existing_paths = {
+                entry.resolve() for entry in list_entries(self._library_dir)
+            }
+        except OSError:
+            existing_paths = set()
+
+        try:
+            path = save_text(title, text, directory=self._library_dir)
+        except (OSError, ValueError) as e:
+            self._set_status("Error saving text")
+            QMessageBox.critical(self, "Save error", str(e))
+            return
+
+        self._active_saved_path = path.resolve()
+        self.refresh_saved_texts(select_path=path)
+        if path.resolve() in existing_paths:
+            self._set_status(f'Already saved as "{path.stem}"')
+        else:
+            self._set_status(f'Saved "{path.stem}"')
+
+    def _load_saved_path(self, path):
+        try:
+            text = load_text(path, directory=self._library_dir)
+        except (OSError, ValueError) as e:
+            self._set_status("Error opening saved text")
+            QMessageBox.critical(self, "Open error", str(e))
+            self.refresh_saved_texts()
+            return False
+
+        self.text_area.setPlainText(text)
+        self._active_saved_path = path.resolve()
+        self._set_status(f'Opened "{path.stem}"')
+        return True
+
+    def open_selected_saved(self):
+        path = self._selected_saved_path()
+        if path is not None:
+            self._load_saved_path(path)
+
+    def rename_selected_saved(self):
+        path = self._selected_saved_path()
+        if path is None:
+            return
+
+        current_title = path.stem
+        new_title, ok = QInputDialog.getText(
+            self, "Rename Saved Text", "New title:",
+            QLineEdit.EchoMode.Normal, current_title
+        )
+        if not ok:
+            return
+        if not new_title.strip():
+            self._set_status("Title cannot be empty")
+            return
+
+        try:
+            new_path = rename_entry(
+                path, new_title, directory=self._library_dir
+            )
+        except FileExistsError as e:
+            self._set_status("A saved text with that title already exists")
+            QMessageBox.warning(self, "Rename error", str(e))
+            return
+        except (OSError, ValueError) as e:
+            self._set_status("Error renaming saved text")
+            QMessageBox.critical(self, "Rename error", str(e))
+            self.refresh_saved_texts(select_path=path)
+            return
+
+        if (
+            self._active_saved_path is not None
+            and self._active_saved_path.resolve() == path.resolve()
+        ):
+            self._active_saved_path = new_path.resolve()
+
+        self.refresh_saved_texts(select_path=new_path)
+        if new_path.resolve() == path.resolve():
+            self._set_status("Title unchanged")
+        else:
+            self._set_status(f'Renamed to "{new_path.stem}"')
+
+    def delete_selected_saved(self):
+        path = self._selected_saved_path()
+        if path is None:
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "Delete Saved Text",
+            f'Delete "{path.stem}"?\n\nThis cannot be undone.',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            delete_entry(path, directory=self._library_dir)
+        except (OSError, ValueError) as e:
+            self._set_status("Error deleting saved text")
+            QMessageBox.critical(self, "Delete error", str(e))
+            self.refresh_saved_texts()
+            return
+
+        if (
+            self._active_saved_path is not None
+            and self._active_saved_path.resolve() == path.resolve()
+        ):
+            self._active_saved_path = None
+
+        self.refresh_saved_texts()
+        self._set_status(f'Deleted "{path.stem}"')
 
     # ------------------------------------------------------------------
     # Playback control

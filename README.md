@@ -15,6 +15,10 @@ kokoro/
 │   └── voices.py           # All 54 built-in voice labels and identifiers
 ├── pyproject.toml          # Package metadata and console command
 ├── requirements.txt        # Editable project install
+├── scripts/
+│   ├── install-common.sh   # Shared installer helpers
+│   ├── install-cpu.sh      # CPU-only PyTorch installation
+│   └── install-gpu.sh      # NVIDIA CUDA PyTorch installation
 └── .gitignore              # Local environments, caches, and build output
 ```
 
@@ -32,32 +36,61 @@ Install either `pulseaudio-utils` (for `paplay`) or `alsa-utils` (for `aplay`) i
 
 ## Choose a compute profile
 
-Create a virtual environment first:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-```
+The two profiles are installed into `.venv`. Each script creates `.venv` if needed, recreates it if it is broken, uses an unsupported Python, or contains the other profile's PyTorch build, and reuses it when no conflicting build is present. Switching profiles therefore never leaves GPU packages in a CPU-only environment (or stale CPU packages in a GPU environment). Both scripts look for a system Python 3.10–3.13; if none is found and [`uv`](https://docs.astral.sh/uv/) is installed, they create the environment with `uv` using Python 3.11 (override with `PYTHON_VERSION`).
 
 ### CPU-only
 
-Install the CPU PyTorch build, then the application dependencies:
+```bash
+./scripts/install-cpu.sh
+```
+
+By default this installs `torch==2.15.0+cpu` from the PyTorch CPU index, then installs the project and its dependencies. No CUDA, `nvidia-*`, or `triton` packages are installed. PyTorch is pinned below 2.16 because 2.16 removed `torch.jit.script`, which `curated-transformers` (used by `misaki`) still imports. Override `TORCH_VERSION` to install a different `<2.16` CPU release.
+
+<details>
+<summary>Manual CPU-only commands</summary>
 
 ```bash
-python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+rm -rf .venv
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install "torch==2.15.0+cpu" --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -r requirements.txt
+python -m unidic download
 ```
+
+</details>
 
 ### NVIDIA GPU (CUDA)
 
-Use the official [PyTorch installation selector](https://pytorch.org/get-started/locally/) to choose Linux, Pip, Python, and a CUDA build compatible with your NVIDIA driver. Run the command it provides, then install the app dependencies:
-
 ```bash
-python -m pip install -r requirements.txt
+./scripts/install-gpu.sh
 ```
 
-PyTorch's CUDA build includes the CUDA runtime libraries it needs; the host still needs a compatible NVIDIA driver. The app defaults to automatic device selection (CUDA when available, otherwise CPU). To override it, set `KOKORO_DEVICE` to `auto`, `cpu`, or `cuda` before launching.
+By default this installs `torch==2.15.0+cu132` from the PyTorch CUDA 13.2 index, then installs the project and its dependencies. PyTorch publishes 2.15.0 only for CUDA 13.2 (`cu132`). To target another CUDA release supported by your NVIDIA driver, override both `TORCH_VERSION` and `CUDA_TAG` with a published wheel pair, for example:
+
+```bash
+TORCH_VERSION=2.11.0 CUDA_TAG=cu128 ./scripts/install-gpu.sh
+```
+
+The script checks that the installed torch matches the requested version and CUDA tag. PyTorch's CUDA build includes the CUDA runtime libraries it needs; the host still needs a compatible NVIDIA driver. To use the official [PyTorch installation selector](https://pytorch.org/get-started/locally/) for another version, install that `torch` wheel first, then run `python -m pip install -r requirements.txt`.
+
+<details>
+<summary>Manual GPU commands (CUDA 13.2)</summary>
+
+```bash
+rm -rf .venv
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install "torch==2.15.0+cu132" --index-url https://download.pytorch.org/whl/cu132
+python -m pip install -r requirements.txt
+python -m unidic download
+```
+
+</details>
+
+The app defaults to automatic device selection (CUDA when available, otherwise CPU). To override it, set `KOKORO_DEVICE` to `auto`, `cpu`, or `cuda` before launching.
 
 ## Run
 
@@ -75,7 +108,7 @@ KOKORO_DEVICE=cpu python app.py
 KOKORO_DEVICE=cuda python app.py
 ```
 
-The requirements install includes the Japanese and Mandarin G2P extras, so all listed language voices can be used. The first synthesis downloads the Kokoro model and required voice data. Subsequent runs use the local cache. The source and instructions are shared; each user installs the PyTorch build that matches their own hardware rather than relying on one oversized, hardware-specific binary.
+The install includes the Japanese and Mandarin G2P extras, so all listed language voices can be used. The install scripts also download the UniDic dictionary required by the Japanese G2P frontend; the English frontend downloads `en_core_web_sm` automatically on first use if it is missing. The first synthesis downloads the Kokoro model and required voice data. Subsequent runs use the local cache. The source and instructions are shared; each user installs the PyTorch build that matches their own hardware rather than relying on one oversized, hardware-specific binary.
 
 ## Features
 

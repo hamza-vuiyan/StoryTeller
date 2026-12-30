@@ -85,3 +85,37 @@ VOICE_TRAITS = {
     "af_bella": "🔥",
     "af_nicole": "🎧",
 }
+
+VOICE_NAMES = {voice_id: name for name, voice_id in VOICES.items()}
+
+DEFAULT_VOICE_ID = "am_adam"
+STARTER_VOICE_IDS = ("am_adam", "af_heart")
+
+LANGUAGE_LABELS = {
+    "a": "American English",
+    "b": "British English",
+    "e": "Spanish",
+    "f": "French",
+    "h": "Hindi",
+    "i": "Italian",
+    "j": "Japanese",
+    "p": "Portuguese",
+    "z": "Mandarin Chinese",
+}
+
+
+def language_code_for(voice_id):
+    """Return the Kokoro language code used by a voice ID."""
+    return voice_id[0] if voice_id else ""
+
+
+def language_label_for(voice_id):
+    """Return a human-readable language name for a voice ID."""
+    code = language_code_for(voice_id)
+    return LANGUAGE_LABELS.get(code, code)
+
+
+def voice_label(display_name, voice_id):
+    """Return the display label including any official voice trait marker."""
+    trait = VOICE_TRAITS.get(voice_id)
+    return f"{display_name} {trait}" if trait else display_name
